@@ -522,6 +522,15 @@ class ReprogrammableKeyV4(ReprogrammableKey):
         flags = {MappingFlag.RAW_XY_DIVERTED: value}
         self._setCidReporting(flags=flags)
 
+    def set_analytics_reporting(self, value: bool) -> None:
+        """If set, the control reports its presses and releases as analytics HID++ events without diverting it.
+
+        Unlike diversion, the control keeps performing its current (possibly remapped) native action; the
+        events are reported in addition, letting software react to presses and releases while the control
+        stays in Regular mode."""
+        flags = {MappingFlag.ANALYTICS_KEY_EVENTS_REPORTING: value}
+        self._setCidReporting(flags=flags)
+
     def remap(self, to: NamedInt):
         """Temporarily remaps this control to another action."""
         self._setCidReporting(remap=int(to))
@@ -590,7 +599,7 @@ class ReprogrammableKeyV4(ReprogrammableKey):
                 )
             bfield |= mapping_flag.value if activated else 0
             bfield |= mapping_flag.value << 1  # The 'Xvalid' bit
-            if self._mapping_flags:  # update flags if already read
+            if self._mapping_flags is not None:  # update flags if already read
                 if activated:
                     self._mapping_flags |= mapping_flag.value
                 else:
@@ -604,11 +613,14 @@ class ReprogrammableKeyV4(ReprogrammableKey):
         if remap != 0:  # update mapping if changing (even if not already read)
             self._mapped_to = remap
 
-        pkt = tuple(struct.pack("!HBH", self._cid, bfield & 0xFF, remap))
-        # TODO: to fully support version 4 of REPROG_CONTROLS_V4, append `(bfield >> 8) & 0xff` here.
-        # But older devices might behave oddly given that byte, so we don't send it.
+        pkt = struct.pack("!HBH", self._cid, bfield & 0xFF, remap)
+        # Version 4+ of REPROG_CONTROLS_V4 carries a second flags byte holding bits 8-15 of the
+        # bitfield (e.g. analyticsKeyEvents). Only append it when one of those high bits is in play:
+        # older devices can misbehave when given the extra byte, so ordinary 5-byte packets are kept.
+        if bfield > 0xFF:
+            pkt += struct.pack("!B", (bfield >> 8) & 0xFF)
         ret = self._device.feature_request(SupportedFeature.REPROG_CONTROLS_V4, 0x30, *pkt)
-        if ret is None or struct.unpack("!BBBBB", ret[:5]) != pkt and logger.isEnabledFor(logging.DEBUG):
+        if (ret is None or ret[: len(pkt)] != pkt) and logger.isEnabledFor(logging.DEBUG):
             logger.debug(f"REPROG_CONTROLS_v4 setCidReporting on device {self._device} didn't echo request packet.")
 
 

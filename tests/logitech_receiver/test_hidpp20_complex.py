@@ -316,6 +316,33 @@ def test_reprogrammable_key_v4_set(responses, index, diverted, persistently_dive
 
 
 @pytest.mark.parametrize(
+    "value, expected_param",
+    [
+        (True, "005000000003"),  # enable: flags byte 0x00, extended byte 0x03 (analytics flag set + valid)
+        (False, "005000000002"),  # disable: extended byte 0x02 (analytics flag clear, but valid)
+    ],
+)
+def test_reprogrammable_key_v4_set_analytics_reporting(value, expected_param, mocker):
+    responses = fake_hidpp.responses_key
+    device = fake_hidpp.Device(
+        "KEY", responses=responses, feature=hidpp20_constants.SupportedFeature.REPROG_CONTROLS_V4, offset=5
+    )
+    device._keys = _hidpp20.get_keys(device)
+    device._keys._ensure_all_keys_queried()
+
+    key = device.keys[0]  # left button, has the ANALYTICS_KEY_EVENTS capability
+    assert KeyFlag.ANALYTICS_KEY_EVENTS in key.flags
+
+    spy_request = mocker.spy(device, "request")
+    key.set_analytics_reporting(value)
+
+    last_call = spy_request.call_args_list[-1][0]
+    param = b"".join(p if isinstance(p, bytes) else bytes([p]) for p in last_call[1:]).hex().upper()
+    assert last_call[0] == 0x530  # setCidReporting on REPROG_CONTROLS_V4 at offset 5
+    assert param == expected_param.upper()
+
+
+@pytest.mark.parametrize(
     "r, index, cid, actionId, remapped, mask, status, action, modifiers, byts, remap",
     [
         (fake_hidpp.responses_key, 1, 0x0051, 0x02, 0x0002, 0x01, 0, "Mouse Button: 2", "Cntrl+", "02000201", "01000400"),

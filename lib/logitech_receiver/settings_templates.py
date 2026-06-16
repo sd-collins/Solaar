@@ -782,6 +782,45 @@ class ScrollRatchetTorque(settings.Setting):
 # the keys for the choice map are Logitech controls (from special_keys)
 # each choice value is a NamedInt with the string from a task (to be shown to the user)
 # and the integer being the control number for that task (to be written to the device)
+# Devices such as the MX Master 4 have a haptic "button" whose click is synthesized by the haptic
+# motor: the firmware plays one pulse on press and one on release as part of the control's native
+# task. When the control is remapped to another action via Key/Button Actions, the firmware keeps
+# the press pulse (tied to physical actuation) but drops the release pulse. To restore it, Solaar
+# enables analytics reporting on the control so it receives press/release events even while the
+# control stays in Regular (non-diverted) mode, then replays a short click waveform on each release.
+_HAPTIC_RELEASE_HANDLER = "haptic-release-replay"
+_HAPTIC_RELEASE_WAVEFORM = hidpp20_constants.HapticWaveForms.SHARP_COLLISION
+_REPROG_ANALYTICS_EVENT = 0x20  # REPROG_CONTROLS_V4 analyticsKeyEvents notification address
+_REPROG_KEY_RELEASE = 0x00  # analyticsKeyEvents state byte: 0x01 press, 0x00 release
+
+
+def _install_haptic_release_replay(device, key_struct):
+    feature_index = device.features[_F.REPROG_CONTROLS_V4]
+    haptic_cid = int(key_struct.key)
+
+    def handler(device, n):
+        if (
+            n.sub_id == feature_index
+            and n.address == _REPROG_ANALYTICS_EVENT
+            and len(n.data) >= 3
+            and ((n.data[0] << 8) | n.data[1]) == haptic_cid
+            and n.data[2] == _REPROG_KEY_RELEASE
+        ):
+            device.feature_request(_F.HAPTIC, 0x40, int(_HAPTIC_RELEASE_WAVEFORM))
+        return None  # never consume the notification
+
+    key_struct.set_analytics_reporting(True)
+    device.add_notification_handler(_HAPTIC_RELEASE_HANDLER, handler)
+
+
+def _remove_haptic_release_replay(device, key_struct):
+    key_struct.set_analytics_reporting(False)
+    try:
+        device.remove_notification_handler(_HAPTIC_RELEASE_HANDLER)
+    except Exception:
+        pass
+
+
 # Solaar only remaps keys (controlled by key gmask and group), not other key reprogramming
 class ReprogrammableKeys(settings.Settings):
     name = "reprogrammable-keys"
@@ -810,7 +849,14 @@ class ReprogrammableKeys(settings.Settings):
         def write(self, device, key, data_bytes):
             key_index = device.keys.index(key)
             key_struct = device.keys[key_index]
-            key_struct.remap(special_keys.CONTROL[common.bytes2int(data_bytes)])
+            target = common.bytes2int(data_bytes)
+            key_struct.remap(special_keys.CONTROL[target])
+            if int(key) == special_keys.CONTROL.Haptic and _F.HAPTIC in device.features:
+                # A remapped haptic control loses its firmware release pulse; replay it from software.
+                if target != int(key_struct.default_task):
+                    _install_haptic_release_replay(device, key_struct)
+                else:
+                    _remove_haptic_release_replay(device, key_struct)
             return True
 
     class validator_class(settings_validator.ChoicesMapValidator):

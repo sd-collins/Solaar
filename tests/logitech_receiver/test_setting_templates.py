@@ -29,6 +29,7 @@ from logitech_receiver import hidpp20_constants
 from logitech_receiver import settings_templates
 from logitech_receiver import settings_validator
 from logitech_receiver import special_keys
+from logitech_receiver.base import HIDPPNotification
 
 from . import fake_hidpp
 
@@ -876,6 +877,78 @@ def test_key_template(test, mocker):
         write_value = setting.write(value)
 
     fake_hidpp.match_requests(tst.matched_calls, test.responses, spy_request.call_args_list)
+
+
+class _HapticKeyStub:
+    def __init__(self, cid):
+        self.key = special_keys.CONTROL[cid]
+        self.analytics_calls = []
+
+    def set_analytics_reporting(self, value):
+        self.analytics_calls.append(value)
+
+
+def _make_reprog_device():
+    return fake_hidpp.Device(
+        "HAPTIC",
+        responses=fake_hidpp.responses_key,
+        feature=hidpp20_constants.SupportedFeature.REPROG_CONTROLS_V4,
+        offset=5,
+    )
+
+
+def test_install_haptic_release_replay(mocker):
+    device = _make_reprog_device()
+    handlers = {}
+    device.add_notification_handler = lambda name, h: handlers.__setitem__(name, h)
+    feature_index = device.features[hidpp20_constants.SupportedFeature.REPROG_CONTROLS_V4]
+    feature_request = mocker.patch.object(device, "feature_request")
+    key = _HapticKeyStub(int(special_keys.CONTROL.Haptic))
+
+    settings_templates._install_haptic_release_replay(device, key)
+
+    assert key.analytics_calls == [True]  # analytics reporting was enabled
+    assert settings_templates._HAPTIC_RELEASE_HANDLER in handlers
+    handler = handlers[settings_templates._HAPTIC_RELEASE_HANDLER]
+
+    cid = int(special_keys.CONTROL.Haptic)
+    cid_hi, cid_lo = (cid >> 8) & 0xFF, cid & 0xFF
+
+    # A release event (state byte 0x00) replays the configured haptic waveform.
+    release = HIDPPNotification(0x11, 0xFF, feature_index, 0x20, bytes([cid_hi, cid_lo, 0x00]))
+    assert handler(device, release) is None  # the handler never consumes the notification
+    feature_request.assert_called_once_with(
+        hidpp20_constants.SupportedFeature.HAPTIC, 0x40, int(settings_templates._HAPTIC_RELEASE_WAVEFORM)
+    )
+
+    # A press event (state byte 0x01) does not replay anything.
+    feature_request.reset_mock()
+    press = HIDPPNotification(0x11, 0xFF, feature_index, 0x20, bytes([cid_hi, cid_lo, 0x01]))
+    assert handler(device, press) is None
+    feature_request.assert_not_called()
+
+    # An event for a different control is ignored.
+    other = HIDPPNotification(0x11, 0xFF, feature_index, 0x20, bytes([0x00, 0x50, 0x00]))
+    assert handler(device, other) is None
+    feature_request.assert_not_called()
+
+    # An event on a different feature index is ignored.
+    wrong_feature = HIDPPNotification(0x11, 0xFF, feature_index + 1, 0x20, bytes([cid_hi, cid_lo, 0x00]))
+    assert handler(device, wrong_feature) is None
+    feature_request.assert_not_called()
+
+
+def test_remove_haptic_release_replay():
+    device = _make_reprog_device()
+    removed = []
+    device.add_notification_handler = lambda name, h: None
+    device.remove_notification_handler = lambda name: removed.append(name)
+    key = _HapticKeyStub(int(special_keys.CONTROL.Haptic))
+
+    settings_templates._remove_haptic_release_replay(device, key)
+
+    assert key.analytics_calls == [False]  # analytics reporting was disabled
+    assert removed == [settings_templates._HAPTIC_RELEASE_HANDLER]
 
 
 @pytest.mark.parametrize(
